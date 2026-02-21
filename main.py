@@ -11,21 +11,17 @@ from audio_asr import AudioProcessor
 
 class AsyncTranslatorWorker:
     def __init__(self, asr_queue: queue.Queue, update_callable):
-        """
-        专门处理网络翻译的异步消费者
-        :param asr_queue: 接收 Whisper 吐出的纯英文片段
-        :param update_callable: 用于更新 UI 的线程安全回调函数
-        """
         self.asr_queue = asr_queue
         self.update_callable = update_callable
         self.is_running = False
-        
-        # 为了防阻塞，我们开辟一条独立事件循环
         self.loop = asyncio.new_event_loop()
+        
+        # 核心优化：复用同一个 Translator 实例（内含 httpx Client）。
+        # 这样底层的 TCP/TLS 连接池会被保持，后续的每次翻译都不用再经历几百毫秒的三次握手！
+        self.translator = Translator()
 
     def start(self):
         self.is_running = True
-        # 把事件循环挂到子线程上运行，以保证不仅不卡渲染，也不卡捕获！
         t = threading.Thread(target=self._run_loop, daemon=True)
         t.start()
 
@@ -34,38 +30,32 @@ class AsyncTranslatorWorker:
         self.loop.run_until_complete(self._process_queue())
 
     async def _process_queue(self):
-        print("[System] 异步翻译工作流已就绪...")
+        print("[System] 极速异步翻译工作流已就绪 (包含长连接维持)...")
         while self.is_running:
             try:
-                # 轮询获取从音频抓取识别出来的英文字幕
-                # get_nowait 配合 sleep 防止 CPU 空转过高
                 text = self.asr_queue.get_nowait()
                 if text:
-                    # 拿到文本后立刻分发一个并发任务去翻译，主循环继续监听！
-                    # 这样即便是连珠炮般快速出字，翻译请求也会全速并发发出
                     asyncio.create_task(self._do_translate(text))
             except queue.Empty:
-                await asyncio.sleep(0.05)
+                # 极端榨取：从原本的 50ms 压低到 10ms 的极速轮询！
+                # 只要 ASR 吐字，网络线程的毫秒级雷达就立刻抓住发射。
+                await asyncio.sleep(0.01)
             except Exception as e:
                 print(f"[Translator Exception] 接收队列错误: {e}")
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.01)
 
     async def _do_translate(self, text: str):
         try:
-            # googletrans==4.0.0-rc1 是基于 httpx 的纯异步库
-            # 直接通过 await 进行高并发非阻塞请求，无需扔进线程池
-            tr = Translator()
-            res = await tr.translate(text, dest='zh-cn')
+            # 直接使用长效保持的 translator 连接复用池
+            res = await self.translator.translate(text, dest='zh-cn')
             zh_text = res.text
-            print(f"[Network] 网络翻译结果返回: {zh_text}")
+            print(f"[Network] 网络翻译极速返回: {zh_text}")
             
-            # 使用 SubtitleWindow 提供的 update_text 接口
-            # 会自动触发 QT 核心机制中的 Signal 并转到主线程刷新界面
             self.update_callable(text, zh_text)
             
         except Exception as e:
-            print(f"[Network Error] 异步翻译过程遭遇阻塞/断网: {e}")
-            self.update_callable(text, "< 网络翻译请求失败/可能被封禁 >")
+            print(f"[Network Error] 异步翻译请求阻塞或被封禁: {e}")
+            self.update_callable(text, "< 翻译失败：检查网络或API >")
 
     def stop(self):
         self.is_running = False

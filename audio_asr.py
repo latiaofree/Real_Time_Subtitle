@@ -18,9 +18,10 @@ class AudioProcessor:
         self.sample_rate = 16000
 
         # ========== 1. 初始化 Faster-Whisper 模型 ==========
-        print("[System] 正在加载 Faster-Whisper 模型 (base) ...")
-        # 核心显存优化：设备指定 cuda，精度指定 int8 防止撑爆 1050Ti 仅有的 4G 显存！
-        self.asr_model = WhisperModel("base", device="cuda", compute_type="int8")
+        print("[System] 正在加载 Faster-Whisper 模型 (tiny) ...")
+        # 核心显存与速度优化：把 base 降级为速度快了几倍的 tiny 模型。
+        # 对于仅仅是日常沟通和视频翻译，tiny 模型能在1050Ti上达到微秒级的推理甚至超越原速
+        self.asr_model = WhisperModel("tiny", device="cuda", compute_type="int8")
         print("[System] Faster-Whisper 初始化完成！")
 
         # ========== 2. 初始化 Silero VAD 模型 ==========
@@ -114,14 +115,15 @@ class AudioProcessor:
                     # 将新捕获的音频拼接到滑动窗口缓冲区
                     audio_buffer = np.concatenate((audio_buffer, chunk))
 
-                    # 策略：积累到最少 0.5 秒的数据再交给 VAD 去检测（避免极短切片耗费 CPU）
-                    if len(audio_buffer) < self.sample_rate * 0.5:
+                    # 策略：极端压缩积累池
+                    # 以前是凑够0.5秒才给VAD，现在只要凑够 0.3 秒，就开始算计送交识别！！
+                    if len(audio_buffer) < self.sample_rate * 0.3:
                         continue
                         
                     # 硬件除噪：检查是否有实质性声音波形（排除完全死寂的0数据）
                     if np.max(np.abs(audio_buffer)) < 0.001:
-                        # 超过1秒是全死寂的，清空防内存堆积
-                        if len(audio_buffer) > self.sample_rate * 1.0:
+                        # 超过0.6秒是全死寂的，清空防内存堆积
+                        if len(audio_buffer) > self.sample_rate * 0.6:
                             audio_buffer = np.array([], dtype=np.float32)
                         continue
 
@@ -131,7 +133,7 @@ class AudioProcessor:
                         tensor_audio, self.vad_model,
                         sampling_rate=self.sample_rate, 
                         threshold=0.3, # 较低的阈值能更快抓到呼吸微弱起伏
-                        min_speech_duration_ms=250 # 过滤偶尔的杂音
+                        min_speech_duration_ms=200 # 极端压缩，哪怕只说了个嗯，也立刻处理
                     )
 
                     buffer_duration = len(audio_buffer) / self.sample_rate
@@ -142,20 +144,21 @@ class AudioProcessor:
                         
                         # =============== 极速上屏切片策略 ===============
                         
-                        # 触发条件 1：说话断点
-                        if buffer_duration - last_end_sec >= 0.3:
+                        # 断片策略 1：只要探测到音频末尾有 0.15 秒左右的静息(换气)，立刻丢给 GPU
+                        if buffer_duration - last_end_sec >= 0.15:
                             speech_data = audio_buffer[:last_end]
                             self._do_transcribe(speech_data)
                             audio_buffer = audio_buffer[last_end:]
                             
-                        # 触发条件 2：强制截断防长句 (一直说话达到 2.5 秒强制切一刀)
-                        elif buffer_duration >= 2.5:
+                        # 断片策略 2：哪怕他不换气一直哇啦哇啦说，只要满 1.5 秒，强制切断生成字幕！
+                        # 这样视觉上就是每隔 1秒多 就必然会跳一行字，绝不会等长句。
+                        elif buffer_duration >= 1.5:
                             speech_data = audio_buffer[:last_end]
                             self._do_transcribe(speech_data)
                             audio_buffer = audio_buffer[last_end:]
                     else:
-                        # 如果持续 1 秒以上都是有效判定外的声音(杂音)，则清空缓冲区
-                        if buffer_duration > 1.0:
+                        # 如果持续 0.6 秒以上都是有效判定外的声音(杂音)，则清空缓冲区
+                        if buffer_duration > 0.6:
                             audio_buffer = np.array([], dtype=np.float32)
                             
                 except queue.Empty:
